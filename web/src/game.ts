@@ -1,4 +1,5 @@
-import { play, say } from './audio';
+import { play, say, sayCallout } from './audio';
+import { CalloutQueue } from './engine/callouts';
 import { Session, type Phase } from './engine/session';
 import type { Effects, ModeDef, ModeView } from './engine/types';
 import { hub } from './hub';
@@ -18,7 +19,24 @@ export interface GameState {
 
 export const game = createStore<GameState>({ session: null, view: null, lastRun: null, personalBests: [] });
 
+function spokenName(id: number): string {
+  const t = settings.get().targets.find((x) => x.id === id);
+  return t && t.name.trim() && t.name.trim() !== `Plate ${id}` ? t.name.trim() : String(id);
+}
+
+/** Speak a callout on this device and/or the hub's speaker. */
+export function speakCallout(c: { text: string; ids: number[]; all: boolean }) {
+  const out = settings.get().calloutOutput ?? 'both';
+  const hubSpeaker = hub.state.get().status === 'connected' && hub.state.get().speaker;
+  // Never silent: if the hub has no speaker, this device speaks whatever the setting says.
+  if (out !== 'hub' || !hubSpeaker) sayCallout(c.text);
+  if (out !== 'device' && hubSpeaker && (c.all || c.ids.length)) hub.send({ c: 'say', ...(c.all ? { all: true } : { ids: c.ids }) });
+}
+
+const callouts = new CalloutQueue(orderedIds, speakCallout, spokenName);
+
 const fx: Effects = {
+  callout: (id, kind) => callouts.add(id, kind),
   sound: (name, opt) => play(name, opt),
   led: (id, color, mode = 'solid', ms) => hub.send({ c: 'led', id, color, mode, ...(ms ? { ms } : {}) }),
   ledAll: (color, mode = 'solid', ms) => hub.send({ c: 'ledAll', color, mode, ...(ms ? { ms } : {}) }),

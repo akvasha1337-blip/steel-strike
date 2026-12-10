@@ -55,6 +55,10 @@ export abstract class BaseMode implements ModeInstance {
   protected set(id: number, state: TState, extra: Partial<TargetView> = {}, led = true) {
     const prev = this.tv[id] || { id, state: 'idle' };
     this.tv[id] = { ...prev, label: undefined, color: undefined, ...extra, id, state };
+    // Every mode: the voice calls each plate the moment it becomes one to shoot.
+    const shootable = (s: TState) => s === 'active' || s === 'owned';
+    if (!this.done && shootable(state) && !shootable(prev.state)) this.fx.callout(id, 'shoot');
+    else if (!this.done && state === 'noshoot' && prev.state !== 'noshoot') this.fx.callout(id, 'noshoot');
     if (!led) return;
     if (state === 'active') this.fx.led(id, LED.go, 'solid');
     else if (state === 'noshoot') this.fx.led(id, LED.noShoot, 'solid');

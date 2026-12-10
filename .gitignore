@@ -6,3 +6,4 @@ firmware/.pio/
 firmware/data/
 .DS_Store
 dist-demo/
+firmware/test_host/test_logic

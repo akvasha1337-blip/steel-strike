@@ -25,7 +25,12 @@ export interface Settings {
   theme: 'dark' | 'light' | 'system';
   volume: number;
   mute: { timer: boolean; hits: boolean; alerts: boolean; music: boolean };
+  /** Extra voice lines ("Shooter ready… standby", winners). Target callouts are always on. */
   voice: boolean;
+  /** Where target callouts are spoken. Undefined (older saves) = both. */
+  calloutOutput?: 'both' | 'device' | 'hub';
+  /** Name (= own Wi-Fi network) of the last hub seen, for the QR code. */
+  lastHubName?: string;
   targetCount: number;
   targets: TargetConfig[];
   players: string[];
@@ -64,6 +69,7 @@ const DEFAULTS: Settings = {
   volume: 0.8,
   mute: { timer: false, hits: false, alerts: false, music: false },
   voice: true,
+  calloutOutput: 'both',
   targetCount: 6,
   targets: layoutTargets(6),
   players: ['Shooter 1', 'Shooter 2'],

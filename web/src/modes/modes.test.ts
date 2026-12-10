@@ -9,7 +9,9 @@ import { modeById, MODES } from './index';
 function fx() {
   const log: string[] = [];
   const leds: Record<number, string> = {};
+  const calls: { id: number; kind: string }[] = [];
   const e: Effects = {
+    callout: (id, kind) => calls.push({ id, kind }),
     sound: (n) => log.push(n),
     led: (id, c, m) => (leds[id] = m === 'off' ? 'off' : c),
     ledAll: (c, m) => {
@@ -17,7 +19,7 @@ function fx() {
     },
     say: () => {},
   };
-  return { e, log, leds };
+  return { e, log, leds, calls };
 }
 
 const IDS = [1, 2, 3, 4, 5, 6];
@@ -209,5 +211,35 @@ describe('custom', () => {
     s.tick(15000);
     expect(s.phase).toBe('done');
     expect(s.result().rows[0].primary).toBe(2);
+  });
+});
+
+describe('mandatory callouts', () => {
+  const twoPlayers = ['A', 'B'];
+  for (const m of MODES) {
+    it(`${m.name}: calls the plates to shoot at the start`, () => {
+      const players = m.players === '1' ? ['A'] : twoPlayers;
+      const { s, calls } = run(m.id, {}, players);
+      // reaction modes light a plate after a random pause
+      for (let t = 1000; t <= 12000 && !calls.some((c) => c.kind === 'shoot'); t += 100) s.tick(t);
+      expect(calls.some((c) => c.kind === 'shoot')).toBe(true);
+    });
+  }
+
+  it('calls each newly lit plate in timed challenge', () => {
+    const { s, calls } = run('timed', { duration: 30, lit: 1 });
+    expect(calls.length).toBe(1);
+    const first = calls[0].id;
+    s.hit(first, 1500, 900);
+    expect(calls.length).toBe(2);
+    expect(calls[1].id).not.toBe(first);
+  });
+
+  it('calls the next plate in a sequence after each hit', () => {
+    const { s, calls } = run('sequence', { length: 4 });
+    const n = calls.length;
+    const target = calls[calls.length - 1].id;
+    s.hit(target, 1500, 900);
+    expect(calls.length).toBe(n + 1);
   });
 });

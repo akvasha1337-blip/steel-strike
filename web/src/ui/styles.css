@@ -323,3 +323,8 @@ table.data td { padding: 8px; border-bottom: 1px solid var(--line); font-variant
 .guide .warn { border-left: 4px solid var(--stop); background: var(--panel-2); padding: 12px 14px; border-radius: 8px; }
 .guide .toc { display: flex; flex-wrap: wrap; gap: 6px; }
 .guide .toc a { font-size: 14px; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--line); text-decoration: none; color: var(--fg); background: var(--panel); }
+
+/* switch targets: live state in Setup */
+.swstate { display: inline-block; padding: 4px 10px; border-radius: 999px; background: var(--panel-2, rgba(127,127,127,.12)); font-variant-numeric: tabular-nums; }
+.swstate.hit { background: #2f9e44; color: #fff; }
+.qr svg { width: 100%; height: 100%; display: block; }

@@ -2,7 +2,8 @@
 //
 // Talks to the browser over USB serial, Bluetooth LE and WebSocket (same line protocol on all three),
 // serves the web app from LittleFS, receives hits from wireless target nodes over ESP-NOW and/or
-// reads piezos wired straight to its ADC pins (SS_WIRED_TARGETS > 0).
+// reads piezos or switches wired straight to its pins (SS_WIRED_TARGETS > 0).
+// SS_SOLO builds also run games on their own and speak the callouts through a speaker.
 
 #include <Arduino.h>
 #include <ArduinoJson.h>
@@ -11,7 +12,9 @@
 #include <ESPAsyncWebServer.h>
 #include <ESPmDNS.h>
 #include <LittleFS.h>
+#if !SS_NO_BLE
 #include <NimBLEDevice.h>
+#endif
 #include <Preferences.h>
 #include <Update.h>
 #include <WiFi.h>
@@ -19,10 +22,13 @@
 #include <esp_timer.h>
 #include <esp_wifi.h>
 
+#include "audio_out.h"
 #include "config.h"
 #include "detector.h"
 #include "leds.h"
 #include "now_proto.h"
+#include "solo.h"
+#include "switch_logic.h"
 
 /* ------------------------------------------------------------------ state */
 
@@ -48,7 +54,9 @@ static LedEngine leds;
 static AsyncWebServer server(80);
 static AsyncWebSocket ws("/ws");
 static DNSServer dns;
+#if !SS_NO_BLE
 static NimBLECharacteristic* bleTx = nullptr;
+#endif
 static volatile bool bleConnected = false;
 static uint16_t bleMtu = 23;
 
@@ -64,6 +72,28 @@ static uint32_t pairUntil = 0;
 static volatile uint32_t restartAt = 0;
 static uint32_t lastClientMs = 0;
 static String deviceName;
+
+// Wired target inputs
+enum InputType : uint8_t { IN_PIEZO = 0, IN_SWITCH = 1 };
+static InputType inputType = (InputType)SS_DEFAULT_INPUT;
+static SwitchLogic switches;
+static uint8_t swLogic = SS_DEFAULT_SW_LOGIC;
+static uint32_t swPulseUs = SS_DEFAULT_SW_PULSE_US;
+static volatile bool swRelearnReq = false;
+static volatile uint32_t swRelearnBad = 0;
+static volatile uint8_t swAwaySeen = 0;  // bit per input: left rest since the monitor last looked
+
+// Standalone games
+static Solo solo;
+static bool soloOn = SS_SOLO;
+static uint8_t soloVolume = 80;
+static bool soloWasActive = false;
+static QueueHandle_t soloQ = nullptr;
+struct SoloEv {
+  uint8_t type;  // 0 hit, 1 short press, 2 long press
+  uint8_t id;
+  int64_t ts;
+};
 
 // Output goes through one task so serial, BLE and WebSocket writes never interleave.
 enum Dest : uint8_t { TO_SERIAL = 1, TO_BLE = 2, TO_WS = 4, TO_ALL = 7 };
@@ -107,7 +137,9 @@ static void logf(const char* fmt, ...) {
   emitTo(TO_SERIAL, buf);
 }
 
-static uint8_t wiredCount() { return min<uint8_t>(SS_WIRED_TARGETS, sizeof(WIRED_PIEZO_PINS)); }
+static uint8_t wiredCount() {
+  return min<uint8_t>(SS_WIRED_TARGETS, inputType == IN_SWITCH ? sizeof(WIRED_SWITCH_PINS) : sizeof(WIRED_PIEZO_PINS));
+}
 static uint8_t targetCount() {
   uint8_t c = wiredCount();
   for (auto& n : nodes)
@@ -125,6 +157,18 @@ static Node* nodeByMac(const uint8_t* mac) {
   return nullptr;
 }
 static bool isWired(uint8_t id) { return id >= 1 && id <= wiredCount(); }
+
+// Per-input settings for wired targets. Piezo: threshold + lockout. Switch: lockout only.
+static uint16_t wiredThr[SS_MAX_TARGETS], wiredDeb[SS_MAX_TARGETS];
+static void wiredConfigure(uint8_t ch, uint16_t thr, uint16_t deb) {
+  if (ch >= SS_MAX_TARGETS) return;
+  wiredThr[ch] = constrain(thr, 20, 4095);
+  wiredDeb[ch] = constrain(deb, 20, 2000);
+  if (inputType == IN_SWITCH)
+    switches.setLockout(ch, wiredDeb[ch]);
+  else
+    detector.configure(ch, wiredThr[ch], wiredDeb[ch]);
+}
 
 static wifi_interface_t nowIf() { return apMode ? WIFI_IF_AP : WIFI_IF_STA; }
 
@@ -171,6 +215,16 @@ static void loadState() {
   wifiPass = prefs.getString("pass", "");
   keepalive = prefs.getBool("keep", true);
   crosstalkMs = prefs.getUChar("xtalk", SS_CROSSTALK_MS);
+  inputType = (InputType)(prefs.getUChar("inp", SS_DEFAULT_INPUT) ? IN_SWITCH : IN_PIEZO);
+  swLogic = prefs.getUChar("swl", SS_DEFAULT_SW_LOGIC);
+  if (swLogic > 2) swLogic = SS_DEFAULT_SW_LOGIC;
+  swPulseUs = constrain((uint32_t)prefs.getUInt("swp", SS_DEFAULT_SW_PULSE_US), 0u, 100000u);
+  soloOn = SS_SOLO && prefs.getBool("so_on", true);
+  soloVolume = prefs.getUChar("so_vol", 80);
+  solo.cfg.targets = constrain(prefs.getUChar("so_tg", SS_WIRED_TARGETS ? SS_WIRED_TARGETS : 6), 1, SS_MAX_TARGETS);
+  solo.cfg.rounds = constrain(prefs.getUChar("so_rd", 10), 1, 50);
+  solo.cfg.seqLen = constrain(prefs.getUChar("so_sq", 4), 2, 8);
+  solo.cfg.timedS = constrain(prefs.getUChar("so_ts", 30), 10, 120);
   for (uint8_t i = 0; i < SS_MAX_TARGETS; i++) {
     char k[12];
     snprintf(k, sizeof k, "n%u", i);
@@ -188,14 +242,14 @@ static void loadState() {
     char k[12];
     snprintf(k, sizeof k, "w%u", i);
     uint32_t v = prefs.getUInt(k, (SS_DEFAULT_DEBOUNCE_MS << 16) | SS_DEFAULT_THRESHOLD);
-    detector.configure(i, v & 0xFFFF, v >> 16);
+    wiredConfigure(i, v & 0xFFFF, v >> 16);
   }
 }
 
 static void saveWired(uint8_t ch) {
   char k[12];
   snprintf(k, sizeof k, "w%u", ch);
-  prefs.putUInt(k, ((uint32_t)detector.debounce(ch) << 16) | detector.threshold(ch));
+  prefs.putUInt(k, ((uint32_t)wiredDeb[ch] << 16) | wiredThr[ch]);
 }
 
 /* ------------------------------------------------------------------ events out */
@@ -257,10 +311,28 @@ static void emitHello() {
   d["targets"] = targetCount();
   d["name"] = deviceName;
   d["mac"] = WiFi.macAddress();
+  if (wiredCount()) {
+    JsonObject in = d["input"].to<JsonObject>();
+    in["type"] = inputType == IN_SWITCH ? "switch" : "piezo";
+    static const char* logics[] = {"closes", "opens", "auto"};
+    in["logic"] = logics[swLogic];
+    in["pulseMs"] = swPulseUs / 1000.0;
+  }
+#if SS_SOLO
+  JsonObject so = d["solo"].to<JsonObject>();
+  so["on"] = soloOn;
+  so["mode"] = solo.mode();
+  so["targets"] = solo.cfg.targets;
+  so["rounds"] = solo.cfg.rounds;
+  so["seqLen"] = solo.cfg.seqLen;
+  so["timedS"] = solo.cfg.timedS;
+  so["volume"] = soloVolume;
+#endif
+  d["speaker"] = (bool)SS_SOLO;
   emitDoc(d);
   for (uint8_t id = 1; id <= wiredCount(); id++) {
     emitWiredNode(id);
-    emitCfg(id, detector.threshold(id - 1), detector.debounce(id - 1));
+    emitCfg(id, wiredThr[id - 1], wiredDeb[id - 1]);
   }
   for (auto& n : nodes)
     if (n.used) {
@@ -299,8 +371,16 @@ static void onWiredHit(const Hit& h) {
 }
 static void onWiredCal(uint8_t ch, CalStage st, uint16_t noise, uint16_t peak) { emitCal(ch + 1, st, noise, peak); }
 
+static bool soloActive() { return SS_SOLO && soloOn && millis() > 3000 && millis() - lastClientMs > SS_SOLO_IDLE_MS; }
+
 static void publishHit(const HitMsg& h) {
   if (isWired(h.id)) leds.flash(h.id - 1);  // nodes flash themselves locally
+  if (soloActive()) {
+    SoloEv e{0, h.id, h.tsUs};
+    xQueueSend(soloQ, &e, 0);
+    return;
+  }
+  if (!armed || !(armedMask & (1UL << h.id))) return;
   char buf[96];
   snprintf(buf, sizeof buf, "{\"t\":\"hit\",\"id\":%u,\"amp\":%u,\"ts\":%lld}", h.id, h.amp, (long long)h.tsUs);
   emit(buf);
@@ -312,7 +392,6 @@ static void hitTask(void*) {
   HitMsg first, other;
   for (;;) {
     if (xQueueReceive(hitQ, &first, portMAX_DELAY) != pdTRUE) continue;
-    if (!armed || !(armedMask & (1UL << first.id))) continue;
     if (!crosstalkMs) {
       publishHit(first);
       continue;
@@ -512,15 +591,16 @@ static void handleCommand(const char* line) {
     armedMask = 0;
     for (JsonVariant v : d["ids"].as<JsonArray>()) armedMask |= 1UL << (v.as<int>() & 31);
     if (!armedMask) armedMask = 0xFFFFFFFF;
+    if (inputType == IN_SWITCH) swRelearnReq = true;  // auto mode: plates are at rest at the start
   } else if (!strcmp(c, "disarm")) {
     armed = false;
   } else if (!strcmp(c, "cfg")) {
     uint8_t id = d["id"] | 0;
     if (isWired(id)) {
       uint8_t ch = id - 1;
-      detector.configure(ch, d["threshold"] | detector.threshold(ch), d["debounce"] | detector.debounce(ch));
+      wiredConfigure(ch, d["threshold"] | wiredThr[ch], d["debounce"] | wiredDeb[ch]);
       saveWired(ch);
-      emitCfg(id, detector.threshold(ch), detector.debounce(ch));
+      emitCfg(id, wiredThr[ch], wiredDeb[ch]);
     } else if (Node* n = nodeById(id)) {
       n->threshold = constrain((int)(d["threshold"] | n->threshold), 20, 4095);
       n->debounce = constrain((int)(d["debounce"] | n->debounce), 20, 2000);
@@ -555,7 +635,9 @@ static void handleCommand(const char* line) {
       }
   } else if (!strcmp(c, "calibrate")) {
     uint8_t id = d["id"] | 0;
-    if (isWired(id))
+    if (isWired(id) && inputType == IN_SWITCH)
+      logf("target %u is a switch: no calibration needed", id);
+    else if (isWired(id))
       detector.startCalibration(id - 1);
     else if (Node* n = nodeById(id)) {
       PktHeader p{SS_MAGIC, P_CAL, n->id};
@@ -601,6 +683,81 @@ static void handleCommand(const char* line) {
     String s;
     serializeJson(o, s);
     emitTo(TO_WS, s.c_str());
+  } else if (!strcmp(c, "say")) {
+    // Callout from the app on the hub speaker: {"c":"say","ids":[3]} / {"all":true} / {"sound":"beep"}
+    uint8_t t[24];
+    uint8_t n = 0;
+    const char* snd = d["sound"] | "";
+    if (!strcmp(snd, "beep")) t[n++] = V_S_BEEP;
+    else if (!strcmp(snd, "standby")) t[n++] = V_STANDBY;
+    else if (!strcmp(snd, "buzz")) t[n++] = V_S_BUZZ;
+    else if (!strcmp(snd, "ding")) t[n++] = V_S_DING;
+    else if (!strcmp(snd, "end")) t[n++] = V_S_END;
+    else if (!strcmp(snd, "test")) {
+      t[n++] = V_READY;
+    }
+    if (d["all"] | false) t[n++] = V_ALL;
+    JsonArray ids = d["ids"].as<JsonArray>();
+    const size_t cnt = ids.size();
+    size_t k = 0;
+    for (JsonVariant v : ids) {
+      const int id = v.as<int>();
+      if (id < 1 || id > 19 || n >= 22) continue;
+      if (k && k == cnt - 1) t[n++] = V_AND;
+      t[n++] = (uint8_t)(V_N0 + id);
+      k++;
+    }
+    const bool queue = d["queue"] | false;
+    if (n) audioPlay(t, n, !queue);
+  } else if (!strcmp(c, "solo")) {
+    if (d["on"].is<bool>()) {
+      soloOn = SS_SOLO && d["on"].as<bool>();
+      prefs.putBool("so_on", soloOn);
+    }
+    if (d["volume"].is<int>()) {
+      soloVolume = constrain((int)d["volume"], 0, 100);
+      prefs.putUChar("so_vol", soloVolume);
+      audioVolume(soloVolume);
+    }
+    if (d["targets"].is<int>()) {
+      solo.cfg.targets = constrain((int)d["targets"], 1, SS_MAX_TARGETS);
+      prefs.putUChar("so_tg", solo.cfg.targets);
+    }
+    if (d["rounds"].is<int>()) {
+      solo.cfg.rounds = constrain((int)d["rounds"], 1, 50);
+      prefs.putUChar("so_rd", solo.cfg.rounds);
+    }
+    if (d["seqLen"].is<int>()) {
+      solo.cfg.seqLen = constrain((int)d["seqLen"], 2, 8);
+      prefs.putUChar("so_sq", solo.cfg.seqLen);
+    }
+    if (d["timedS"].is<int>()) {
+      solo.cfg.timedS = constrain((int)d["timedS"], 10, 120);
+      prefs.putUChar("so_ts", solo.cfg.timedS);
+    }
+    if (d["mode"].is<int>()) {
+      const int m = d["mode"];
+      if (m >= 1 && m <= SOLO_MODE_COUNT) solo.setMode(m, false);
+    }
+    emitHello();
+  } else if (!strcmp(c, "input")) {
+    // Target sensor type. Pins change between piezo and switch, so the hub restarts.
+    const char* type = d["type"] | (inputType == IN_SWITCH ? "switch" : "piezo");
+    const char* logic = d["logic"] | "";
+    const uint8_t newType = !strcmp(type, "switch") ? IN_SWITCH : IN_PIEZO;
+    uint8_t newLogic = swLogic;
+    if (!strcmp(logic, "closes")) newLogic = SW_CLOSES;
+    else if (!strcmp(logic, "opens")) newLogic = SW_OPENS;
+    else if (!strcmp(logic, "auto")) newLogic = SW_AUTO;
+    uint32_t newPulse = swPulseUs;
+    if (!d["pulseMs"].isNull()) newPulse = constrain((uint32_t)lrintf(d["pulseMs"].as<float>() * 1000), 0u, 100000u);
+    if (newType != inputType || newLogic != swLogic || newPulse != swPulseUs) {
+      prefs.putUChar("inp", newType);
+      prefs.putUChar("swl", newLogic);
+      prefs.putUInt("swp", newPulse);
+      logf("input settings saved, restarting");
+      restartAt = millis() + 600;
+    }
   } else if (!strcmp(c, "reboot")) {
     restartAt = millis() + 300;
   }
@@ -637,6 +794,7 @@ static void outTask(void*) {
     }
     if (m.text[0] != '#') {
       if ((m.dest & TO_WS) && ws.count()) ws.textAll(m.text, len);
+#if !SS_NO_BLE
       if ((m.dest & TO_BLE) && bleConnected && bleTx) {
         const size_t chunk = max<int>(20, min<int>(bleMtu - 3, 180));
         String line = String(m.text) + "\n";
@@ -647,6 +805,7 @@ static void outTask(void*) {
           if (line.length() > chunk) vTaskDelay(pdMS_TO_TICKS(4));
         }
       }
+#endif
     }
     free(m.text);
   }
@@ -671,6 +830,7 @@ static void serialTask(void*) {
   }
 }
 
+#if !SS_NO_BLE
 class BleServerCb : public NimBLEServerCallbacks {
   void onConnect(NimBLEServer* s, ble_gap_conn_desc* desc) override {
     bleConnected = true;
@@ -716,6 +876,7 @@ static void startBle() {
   adv->setScanResponse(true);
   adv->start();
 }
+#endif
 
 static void onWsEvent(AsyncWebSocket*, AsyncWebSocketClient* client, AwsEventType type, void* arg, uint8_t* data, size_t len) {
   if (type == WS_EVT_CONNECT) {
@@ -754,6 +915,13 @@ static void startWeb() {
       if (Update.write(data, len) != len) logf("OTA write error");
       if (final) logf(Update.end(true) ? "OTA done" : "OTA failed");
     });
+  // Captive-portal probes from phones and laptops: answer with a redirect to the app so the
+  // phone's "sign in to network" sheet opens it straight after joining (QR code → app).
+  auto toApp = [](AsyncWebServerRequest* r) {
+    r->redirect("http://" + (apMode ? WiFi.softAPIP().toString() : WiFi.localIP().toString()) + "/");
+  };
+  for (const char* u : {"/generate_204", "/gen_204", "/hotspot-detect.html", "/library/test/success.html", "/connecttest.txt", "/ncsi.txt", "/redirect", "/canonical.html", "/success.txt"})
+    server.on(u, HTTP_GET, toApp);
   server.serveStatic("/", LittleFS, "/").setDefaultFile("index.html").setCacheControl("no-cache");
   server.onNotFound([](AsyncWebServerRequest* r) {
     // Captive portal: send any unknown URL to the app.
@@ -763,6 +931,109 @@ static void startWeb() {
       r->send(404, "text/plain", "Not found");
   });
   server.begin();
+}
+
+/* ------------------------------------------------------------------ standalone games */
+
+class HubSoloOut : public SoloOut {
+ public:
+  void play(const uint8_t* t, uint8_t n, bool interrupt) override { audioPlay(t, n, interrupt); }
+  bool speaking() override { return audioBusy(); }
+  uint32_t random32() override { return esp_random(); }
+  uint32_t readyTargets() override {
+    uint32_t all = 0;
+    for (uint8_t id = 1; id <= targetCount() && id <= 32; id++) {
+      Node* n = nodeById(id);
+      if (isWired(id) || (n && n->online)) all |= 1UL << (id - 1);
+    }
+    if (inputType != IN_SWITCH || !wiredCount()) return all;
+    // Switches: (auto) learn each rest state now, and leave out any stuck in the hit position.
+    swRelearnReq = true;
+    for (int i = 0; i < 20 && swRelearnReq; i++) vTaskDelay(pdMS_TO_TICKS(5));
+    const uint32_t bad = swRelearnReq ? 0 : swRelearnBad;
+    for (uint8_t ch = 0; ch < wiredCount(); ch++)
+      if ((bad >> ch) & 1) logf("target %u switch is not at rest: left out", ch + 1);
+    return all & ~bad;
+  }
+  void report(const char* json) override { emit(json); }
+  void modeChanged(uint8_t m) override { prefs.putUChar("so_md", m); }
+};
+static HubSoloOut soloOut;
+
+static void soloTask(void*) {
+  SoloEv e;
+  for (;;) {
+    const bool active = soloActive();
+    if (active != soloWasActive) {
+      soloWasActive = active;
+      if (active) {
+        logf("standalone games on: %u target(s), mode %u", solo.cfg.targets, solo.mode());
+        solo.greet(nowUs());
+      } else {
+        solo.abort();  // the app is in charge now
+      }
+    }
+    while (xQueueReceive(soloQ, &e, 0) == pdTRUE) {
+      if (!active) continue;
+      if (e.type == 0) solo.hit(e.id, e.ts, nowUs());
+      else solo.button(nowUs(), e.type == 2);
+    }
+    if (active) solo.tick(nowUs());
+    vTaskDelay(pdMS_TO_TICKS(5));
+  }
+}
+
+// BOOT button and the optional start button: short press = start/stop, hold 1 s = next mode.
+static void pollButtons() {
+  static uint32_t downAt = 0;
+  static bool longSent = false;
+  bool down = digitalRead(SS_BUTTON_PIN) == LOW;
+#if defined(SS_START_PIN) && SS_START_PIN >= 0
+  down = down || digitalRead(SS_START_PIN) == LOW;
+#endif
+  const uint32_t t = millis();
+  if (down && !downAt) {
+    downAt = t;
+    longSent = false;
+  } else if (down && !longSent && t - downAt >= 1000) {
+    longSent = true;
+    SoloEv e{2, 0, 0};
+    if (soloQ) xQueueSend(soloQ, &e, 0);
+  } else if (!down && downAt) {
+    if (!longSent && t - downAt >= 40) {
+      SoloEv e{1, 0, 0};
+      if (soloQ) xQueueSend(soloQ, &e, 0);
+    }
+    downAt = 0;
+  }
+}
+
+/* ------------------------------------------------------------------ switch inputs */
+
+static void switchesBegin() {
+  for (uint8_t ch = 0; ch < wiredCount(); ch++) pinMode(WIRED_SWITCH_PINS[ch], INPUT_PULLUP);
+  delay(5);
+  switches.setup(wiredCount(), (SwLogic)swLogic, swPulseUs);
+  for (uint8_t ch = 0; ch < wiredCount(); ch++) switches.setLockout(ch, wiredDeb[ch] ? wiredDeb[ch] : SS_DEFAULT_DEBOUNCE_MS);
+}
+
+// Runs on core 1 in a tight loop: every input is read every few microseconds.
+static void switchesSweep() {
+  const uint8_t n = wiredCount();
+  for (uint8_t ch = 0; ch < n; ch++) {
+    const bool closed = digitalRead(WIRED_SWITCH_PINS[ch]) == LOW;
+    const int64_t now = nowUs();
+    int64_t ts;
+    if (switches.feed(ch, closed, now, ts)) {
+      HitMsg m{(uint8_t)(ch + 1), (uint16_t)1000, ts};
+      xQueueSend(hitQ, &m, 0);
+    }
+    if (!switches.atRest(ch)) swAwaySeen |= 1 << ch;
+  }
+  if (swRelearnReq) {
+    swRelearnBad = switches.relearn(nowUs());
+    swRelearnReq = false;
+  }
 }
 
 /* ------------------------------------------------------------------ Wi-Fi */
@@ -781,7 +1052,11 @@ static void startWifi() {
   // Modem sleep must stay on: with Bluetooth also running, the ESP32 radio coexistence code
   // aborts in esp_bt_controller_enable() if Wi-Fi power save is off (WIFI_PS_NONE).
   // ESP-NOW still works; nodes retry the rare packet that lands in a sleep window.
+#if SS_NO_BLE
+  WiFi.setSleep(false);  // no Bluetooth to share the radio with: lowest Wi-Fi latency
+#else
   WiFi.setSleep(true);
+#endif
   if (wifiSsid.length()) {
     WiFi.mode(WIFI_STA);
     WiFi.begin(wifiSsid.c_str(), wifiPass.c_str());
@@ -834,8 +1109,15 @@ static void serviceTask(void*) {
     if (monitorOn && t - lastLvl >= 100) {
       lastLvl = t;
       for (uint8_t ch = 0; ch < wiredCount(); ch++) {
-        char buf[48];
-        snprintf(buf, sizeof buf, "{\"t\":\"lvl\",\"id\":%u,\"v\":%u}", ch + 1, detector.takeLevel(ch));
+        char buf[80];
+        if (inputType == IN_SWITCH) {
+          // v = 4095 when the switch is (or was, since the last report) in the hit position
+          const bool away = (swAwaySeen >> ch) & 1;
+          swAwaySeen &= ~(1 << ch);
+          snprintf(buf, sizeof buf, "{\"t\":\"lvl\",\"id\":%u,\"v\":%u,\"closed\":%s}", ch + 1, away ? 4095 : 0, switches.closed(ch) ? "true" : "false");
+        } else {
+          snprintf(buf, sizeof buf, "{\"t\":\"lvl\",\"id\":%u,\"v\":%u}", ch + 1, detector.takeLevel(ch));
+        }
         emit(buf);
       }
     }
@@ -853,6 +1135,14 @@ static void serviceTask(void*) {
         pairWasOpen = 1;
       }
     }
+    if (inputType == IN_SWITCH)
+      for (uint8_t ch = 0; ch < wiredCount(); ch++)
+        if (switches.takeStuck(ch)) {
+          char buf[120];
+          snprintf(buf, sizeof buf, "{\"t\":\"err\",\"msg\":\"Target %u switch is stuck in the hit position. Check the plate and wiring.\"}", ch + 1);
+          emit(buf);
+        }
+    pollButtons();
     leds.update();
     statusLed();
     if (restartAt && t > restartAt) ESP.restart();
@@ -870,6 +1160,16 @@ void setup() {
   digitalWrite(SS_STATUS_LED, SS_STATUS_ACTIVE_HIGH);
 #endif
   pinMode(SS_BUTTON_PIN, INPUT_PULLUP);
+#if defined(SS_START_PIN) && SS_START_PIN >= 0
+  pinMode(SS_START_PIN, INPUT_PULLUP);
+#endif
+  {
+    // Input type decides the pin map, so read it before anything uses wiredCount().
+    Preferences p;
+    p.begin("ss", true);
+    inputType = p.getUChar("inp", SS_DEFAULT_INPUT) ? IN_SWITCH : IN_PIEZO;
+    p.end();
+  }
 
   outQ = xQueueCreate(64, sizeof(OutMsg));
   cmdQ = xQueueCreate(32, sizeof(char*));
@@ -883,12 +1183,23 @@ void setup() {
   snprintf(name, sizeof name, "SteelStrike-%02X%02X", mac[4], mac[5]);
   deviceName = name;
 
+  for (uint8_t i = 0; i < SS_MAX_TARGETS; i++) {
+    wiredThr[i] = SS_DEFAULT_THRESHOLD;
+    wiredDeb[i] = SS_DEFAULT_DEBOUNCE_MS;
+  }
   if (wiredCount()) {
-    detector.begin(WIRED_PIEZO_PINS, wiredCount(), onWiredHit, onWiredCal);
+    if (inputType == IN_PIEZO) detector.begin(WIRED_PIEZO_PINS, wiredCount(), onWiredHit, onWiredCal);
     leds.begin(SS_LED_PIN, wiredCount(), SS_LEDS_PER_TARGET);
   }
   loadState();
-  logf("Steel Strike hub %s, %u wired target(s)", SS_FW_VERSION, wiredCount());
+  if (wiredCount() && inputType == IN_SWITCH) switchesBegin();
+  logf("Steel Strike hub %s, %u wired %s target(s)", SS_FW_VERSION, wiredCount(), inputType == IN_SWITCH ? "switch" : "piezo");
+#if SS_SOLO
+  soloQ = xQueueCreate(16, sizeof(SoloEv));
+  solo.begin(&soloOut, prefs.getUChar("so_md", SOLO_CALLOUT));
+  audioBegin(soloVolume);
+  xTaskCreatePinnedToCore(soloTask, "solo", 4096, nullptr, 3, nullptr, 0);
+#endif
 
   // USB works straight away, even while Wi-Fi is still trying to join (up to 15 s).
   xTaskCreatePinnedToCore(cmdTask, "cmd", 8192, nullptr, 2, nullptr, 0);
@@ -900,8 +1211,10 @@ void setup() {
   startWifi();
   startNow();
   startWeb();
+#if !SS_NO_BLE
   esp_wifi_set_ps(WIFI_PS_MIN_MODEM);  // see startWifi(): required before BLE starts
   startBle();
+#endif
 
   xTaskCreatePinnedToCore(nowTask, "now", 6144, nullptr, 3, nullptr, 0);
   xTaskCreatePinnedToCore(serviceTask, "svc", 6144, nullptr, 1, nullptr, 0);
@@ -909,8 +1222,13 @@ void setup() {
 }
 
 void loop() {
-  // Core 1 is dedicated to sampling wired piezos (~8 kHz per channel with six channels).
-  if (wiredCount()) {
+  // Core 1 is dedicated to sampling wired piezos (~8 kHz per channel with six channels)
+  // or switches (each input read every few microseconds).
+  if (wiredCount() && inputType == IN_SWITCH) {
+    const uint32_t start = millis();
+    while (millis() - start < 50) switchesSweep();
+    yield();
+  } else if (wiredCount()) {
     const uint32_t start = millis();
     while (millis() - start < 50) detector.sweep();
     yield();

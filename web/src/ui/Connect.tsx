@@ -3,6 +3,7 @@ import { hub } from '../hub';
 import { settings } from '../settings';
 import { useStore } from '../store';
 import { availability, type TransportKind } from '../transports/types';
+import { QrCard } from './QrCard';
 
 const ESP_WEB_TOOLS = 'https://unpkg.com/esp-web-tools@10.0.1/dist/web/install-button.js?module';
 
@@ -250,6 +251,8 @@ export function ConnectScreen() {
         </section>
       </div>
 
+      <QrCard />
+
       <div class="grid2">
         <section class="panel stack">
           <h2>Install firmware</h2>
@@ -259,8 +262,15 @@ export function ConnectScreen() {
                 <p class="muted" style="margin:0">Plug the board in by USB, then press the button for that board. Takes about a minute.</p>
                 <div class="row">
                   {/* @ts-ignore web component */}
-                  <esp-web-install-button manifest="./firmware/manifest-hub.json">
+                  <esp-web-install-button manifest="./firmware/manifest-hub-instant.json">
                     <button slot="activate" class="btn primary">
+                      Install instant hub firmware
+                    </button>
+                    {/* @ts-ignore */}
+                  </esp-web-install-button>
+                  {/* @ts-ignore web component */}
+                  <esp-web-install-button manifest="./firmware/manifest-hub.json">
+                    <button slot="activate" class="btn">
                       Install hub firmware
                     </button>
                     {/* @ts-ignore */}
@@ -280,7 +290,7 @@ export function ConnectScreen() {
                     {/* @ts-ignore */}
                   </esp-web-install-button>
                 </div>
-                <p class="muted small" style="margin:0">Hub = ESP32 DevKit V1 talking to wireless targets. Wired hub = ESP32 DevKit with the piezos wired straight to it (no target boards). Target = ESP32-C3 SuperMini (one per plate). Disconnect from the hub above before installing.</p>
+                <p class="muted small" style="margin:0">Instant hub = ESP32 DevKit with switch (or piezo) targets wired to it and a speaker: plays on its own, no phone needed. Hub = ESP32 DevKit V1 talking to wireless targets. Wired hub = ESP32 DevKit with the piezos wired straight to it (no target boards). Target = ESP32-C3 SuperMini (one per plate). Disconnect from the hub above before installing.</p>
               </>
             ) : espTools === 'failed' ? (
               <div class="note bad">The installer couldn’t load (needs internet). Use the PlatformIO steps in the setup guide instead.</div>

@@ -75,6 +75,8 @@ export interface Effects {
   led(id: number, color: string, mode?: LedMode, ms?: number): void;
   ledAll(color: string, mode?: LedMode, ms?: number): void;
   say(text: string): void;
+  /** Mandatory voice callout: a plate became one to shoot (or not to shoot). */
+  callout(id: number, kind: 'shoot' | 'noshoot'): void;
 }
 
 export interface ModeContext {
