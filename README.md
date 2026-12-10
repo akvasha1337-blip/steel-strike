@@ -6,6 +6,10 @@ Interactive steel-target games for a real shooting range. Piezo sensors on the p
 - **Firmware** (`firmware/`): a hub ESP32 at the shooting line (USB, Bluetooth or Wi-Fi to the browser) and an ESP32-C3 node on each plate (ESP-NOW radio to the hub).
 - **Wiring guide** (`docs/wiring-guide.html`): illustrated, printable — parts list, circuits, exact pins, mounting, testing, safety. The same guide is in the app under *Wiring guide*.
 
+## New: instant hub (switch targets, spoken callouts, no phone needed)
+
+One ESP32 reads up to 6 switch targets, runs four games itself and speaks every callout through a small speaker. Scan a printed QR code if you want the app on a phone: it joins the hub's network and opens by itself. See [docs/INSTANT.md](docs/INSTANT.md).
+
 ## 5-minute quick start
 
 1. Open the hosted app in Chrome on a laptop (GitHub Pages URL once deployed, or `cd web && npm install && npm run dev`).
