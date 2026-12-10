@@ -1,4 +1,4 @@
-import { ClockSync, encode, parseLine, type HubCommand, type HubEvent } from './protocol';
+import { ClockSync, encode, parseLine, type HubCommand, type HubEvent, type HubInput, type HubSolo } from './protocol';
 import { settings } from './settings';
 import { createStore } from './store';
 import { BleTransport } from './transports/ble';
@@ -44,6 +44,12 @@ export interface HubState {
   cal: CalState | null;
   relay: unknown;
   botOn: boolean;
+  input: HubInput | null;
+  solo: HubSolo | null;
+  speaker: boolean;
+  /** Switch targets: is the switch closed right now (live, while monitoring). */
+  closed: Record<number, boolean>;
+  lastSolo: Extract<HubEvent, { t: 'solo' }> | null;
 }
 
 const initial: HubState = {
@@ -64,6 +70,11 @@ const initial: HubState = {
   cal: null,
   relay: null,
   botOn: false,
+  input: null,
+  solo: null,
+  speaker: false,
+  closed: {},
+  lastSolo: null,
 };
 
 type HitListener = (id: number, localMs: number, amp: number) => void;
@@ -200,7 +211,8 @@ class Hub {
     const st = this.state;
     switch (ev.t) {
       case 'hello':
-        st.set({ fw: ev.fw, layout: ev.layout, targets: ev.targets, name: ev.name || 'Steel Strike hub' });
+        st.set({ fw: ev.fw, layout: ev.layout, targets: ev.targets, name: ev.name || 'Steel Strike hub', input: ev.input ?? null, solo: ev.solo ?? null, speaker: !!ev.speaker });
+        if (ev.name && /^SteelStrike-/.test(ev.name) && settings.get().lastHubName !== ev.name) settings.set({ lastHubName: ev.name });
         break;
       case 'hit': {
         const local = this.clock.toLocal(ev.ts, now);
@@ -220,7 +232,7 @@ class Hub {
         break;
       }
       case 'lvl':
-        st.set((s) => ({ levels: { ...s.levels, [ev.id]: ev.v } }));
+        st.set((s) => ({ levels: { ...s.levels, [ev.id]: ev.v }, ...(ev.closed !== undefined ? { closed: { ...s.closed, [ev.id]: ev.closed } } : {}) }));
         break;
       case 'cal':
         st.set({ cal: { id: ev.id, stage: ev.stage ?? 'done', peak: ev.peak, noise: ev.noise } });
@@ -239,6 +251,9 @@ class Hub {
         break;
       case 'err':
         st.set({ error: ev.msg });
+        break;
+      case 'solo':
+        st.set({ lastSolo: ev });
         break;
       case 'hb':
         break;

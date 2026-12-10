@@ -29,12 +29,18 @@
 #if defined(SS_BOARD_DEVKIT)
 // ESP32 DevKit V1. Piezo inputs must be ADC1 pins (ADC2 is unusable while Wi-Fi runs).
 static const uint8_t WIRED_PIEZO_PINS[] = {36, 39, 34, 35, 32, 33};
+// Switch targets: pins with internal pull-ups (36/39/34/35 have none). Switch between pin and GND.
+static const uint8_t WIRED_SWITCH_PINS[] = {32, 33, 27, 14, 16, 17};
+#define SS_SPEAKER_DAC_PIN 25   // built-in DAC → amplifier (PAM8403) → speaker
+#define SS_START_PIN 26         // optional start button to GND (BOOT works too)
 #define SS_LED_PIN 13
 #define SS_STATUS_LED 2
 #define SS_STATUS_ACTIVE_HIGH 1
 #define SS_BUTTON_PIN 0
 #elif defined(SS_BOARD_S3)
 static const uint8_t WIRED_PIEZO_PINS[] = {1, 2, 3, 4, 5, 6, 7, 8};
+static const uint8_t WIRED_SWITCH_PINS[] = {9, 10, 11, 12, 13, 14, 17, 18};
+#define SS_START_PIN -1
 #define SS_LED_PIN 16
 #define SS_STATUS_LED -1
 #define SS_STATUS_ACTIVE_HIGH 1
@@ -53,4 +59,25 @@ static const uint8_t WIRED_PIEZO_PINS[] = {1, 2, 3, 4, 5, 6, 7, 8};
 
 #ifndef SS_WIRED_TARGETS
 #define SS_WIRED_TARGETS 0
+#endif
+
+// Target input type for wired builds: 0 = piezo (analog), 1 = switch. Changeable in the app.
+#ifndef SS_DEFAULT_INPUT
+#define SS_DEFAULT_INPUT 0
+#endif
+#define SS_DEFAULT_SW_LOGIC 2        // 0 hit = closes, 1 hit = opens briefly, 2 auto (learn rest state)
+#define SS_DEFAULT_SW_PULSE_US 1000  // a switch must stay in the hit state this long to count
+
+// Standalone games + speaker voice (SS_SOLO=1 builds). Needs the ESP32 built-in DAC.
+#ifndef SS_SOLO
+#define SS_SOLO 0
+#endif
+#if SS_SOLO && !defined(SS_SPEAKER_DAC_PIN)
+#error "SS_SOLO needs a board with the built-in DAC (ESP32 DevKit)"
+#endif
+#define SS_SOLO_IDLE_MS 6000         // standalone games resume this long after the app goes quiet
+
+// Leave Bluetooth out (smaller, faster boot, no Wi-Fi/BLE coexistence issues).
+#ifndef SS_NO_BLE
+#define SS_NO_BLE 0
 #endif

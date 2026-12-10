@@ -1,8 +1,10 @@
 import { useEffect, useState } from 'preact/hooks';
 import { play, say, unlockAudio } from '../audio';
+import { speakCallout } from '../game';
 import { hub } from '../hub';
 import { applyTheme, defaultTarget, layoutTargets, settings, type Shape, type TargetConfig } from '../settings';
 import { useStore } from '../store';
+import { HubPanel } from './HubPanel';
 import { Range } from './Range';
 
 const SHAPES: { value: Shape; label: string }[] = [
@@ -62,7 +64,19 @@ function CalPanel({ t }: { t: TargetConfig }) {
   );
 }
 
+function SwitchState({ id }: { id: number }) {
+  const closed = useStore(hub.state, (s) => s.closed[id]);
+  const away = useStore(hub.state, (s) => (s.levels[id] ?? 0) > 0);
+  if (closed === undefined) return <span class="muted">waiting for the hub…</span>;
+  return (
+    <span class={`swstate ${away ? 'hit' : ''}`} id={`sw-${id}`}>
+      Switch <b>{closed ? 'closed' : 'open'}</b> · {away ? 'HIT position' : 'at rest'}
+    </span>
+  );
+}
+
 function TargetCard({ t, selected, onSelect, connected }: { t: TargetConfig; selected: boolean; onSelect: () => void; connected: boolean }) {
+  const isSwitch = useStore(hub.state, (s) => s.status === 'connected' && s.input?.type === 'switch');
   const level = useStore(hub.state, (s) => s.levels[t.id] ?? 0);
   const [peak, setPeak] = useState(0);
   useEffect(() => {
@@ -93,6 +107,13 @@ function TargetCard({ t, selected, onSelect, connected }: { t: TargetConfig; sel
           <input type="range" id={`size-${t.id}`} min={0.6} max={1.6} step={0.05} value={t.size} onInput={(e) => updateTarget(t.id, { size: Number((e.target as HTMLInputElement).value) })} />
         </label>
       </div>
+      {isSwitch ? (
+        <div class="field">
+          <span>Live switch state</span>
+          <SwitchState id={t.id} />
+          <small>Push the plate by hand: it should read “HIT position” and the plate ripples above.</small>
+        </div>
+      ) : (
       <div class="field">
         <span>
           Hit threshold <b class="tabnum">{t.threshold}</b> <span class="muted">— live signal</span>
@@ -114,6 +135,7 @@ function TargetCard({ t, selected, onSelect, connected }: { t: TargetConfig; sel
         />
         <small>Raise it if wind or nearby plates cause false hits; lower it if real hits are missed.</small>
       </div>
+      )}
       <label class="field">
         <span>
           Ignore time after a hit <b class="tabnum">{t.debounce} ms</b>
@@ -122,7 +144,7 @@ function TargetCard({ t, selected, onSelect, connected }: { t: TargetConfig; sel
           type="range"
           id={`deb-${t.id}`}
           min={50}
-          max={500}
+          max={isSwitch ? 1000 : 500}
           step={10}
           value={t.debounce}
           onInput={(e) => updateTarget(t.id, { debounce: Number((e.target as HTMLInputElement).value) })}
@@ -130,9 +152,11 @@ function TargetCard({ t, selected, onSelect, connected }: { t: TargetConfig; sel
         />
       </label>
       <div class="row">
-        <button class="btn sm" disabled={!connected} onClick={() => hub.send({ c: 'calibrate', id: t.id })}>
-          Calibrate
-        </button>
+        {!isSwitch && (
+          <button class="btn sm" disabled={!connected} onClick={() => hub.send({ c: 'calibrate', id: t.id })}>
+            Calibrate
+          </button>
+        )}
         <button class="btn sm" disabled={!connected} onClick={() => hub.send({ c: 'led', id: t.id, color: '#00FF00', mode: 'blink', ms: 1500 })}>
           Test light
         </button>
@@ -177,6 +201,8 @@ export function SetupScreen() {
 
   const setCount = (n: number) => {
     settings.set((s) => ({ targetCount: n, targets: layoutTargets(n, s.targets.filter((t) => t.id <= n)) }));
+    // Hubs that play on their own need the same plate count.
+    if (hub.state.get().solo) hub.send({ c: 'solo', targets: Math.min(n, 6) });
   };
   const respace = () => settings.set((s) => ({ targets: s.targets.map((t) => ({ ...t, x: defaultTarget(t.id, s.targets.length).x, y: defaultTarget(t.id, s.targets.length).y })) }));
 
@@ -211,6 +237,8 @@ export function SetupScreen() {
           Drag plates to match where they stand. Left-to-right order decides sides in Head-to-Head and the order in Sequence. Strike a plate: it ripples here.
         </p>
       </section>
+
+      <HubPanel />
 
       <section class="stack">
         <h2 class="section-title">Sensors</h2>
@@ -269,9 +297,18 @@ export function SetupScreen() {
             ))}
             <label class="check">
               <input type="checkbox" id="voice" checked={cfg.voice} onChange={(e) => settings.set({ voice: (e.target as HTMLInputElement).checked })} />
-              Voice calls (“Shooter ready… standby”)
+              Extra voice lines (“Shooter ready… standby”, winners)
             </label>
           </div>
+          <label class="field">
+            <span>Target callouts (always on, every mode)</span>
+            <select id="callout-output" value={cfg.calloutOutput ?? 'both'} onChange={(e) => settings.set({ calloutOutput: (e.target as HTMLSelectElement).value as any })}>
+              <option value="both">This device and the hub speaker</option>
+              <option value="device">This device only</option>
+              <option value="hub">Hub speaker only</option>
+            </select>
+            <small>The voice calls each plate to shoot the moment it goes live. If the hub has no speaker, this device always speaks.</small>
+          </label>
           <div class="row">
             <button
               class="btn sm"
@@ -290,6 +327,15 @@ export function SetupScreen() {
               }}
             >
               Test ding
+            </button>
+            <button
+              class="btn sm"
+              onClick={() => {
+                unlockAudio();
+                speakCallout({ text: 'Three.', ids: [3], all: false });
+              }}
+            >
+              Test callout
             </button>
             <button class="btn sm" onClick={() => say('Shooter ready. Standby.')}>
               Test voice

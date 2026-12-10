@@ -15,10 +15,21 @@ const CATEGORY: Record<SoundName, keyof ReturnType<typeof settings.get>['mute']>
   record: 'music',
 };
 
+let speechPrimed = false;
+
 export function unlockAudio() {
   try {
     if (!ctx) ctx = new (window.AudioContext || (window as any).webkitAudioContext)();
     if (ctx.state === 'suspended') ctx.resume();
+  } catch {}
+  // iOS only lets a page speak after it has spoken once inside a tap: prime it silently.
+  try {
+    if (!speechPrimed && window.speechSynthesis) {
+      const u = new SpeechSynthesisUtterance(' ');
+      u.volume = 0;
+      window.speechSynthesis.speak(u);
+      speechPrimed = true;
+    }
   } catch {}
 }
 
@@ -122,6 +133,19 @@ export function play(name: SoundName, opt: { id?: number } = {}) {
       break;
     }
   }
+}
+
+/** Mandatory target callout: ignores the voice switch and never goes below 60 % volume. */
+export function sayCallout(text: string) {
+  try {
+    const synth = window.speechSynthesis;
+    if (!synth) return;
+    synth.cancel();
+    const u = new SpeechSynthesisUtterance(text);
+    u.rate = 1.15;
+    u.volume = Math.max(0.6, Math.min(1, settings.get().volume + 0.2));
+    synth.speak(u);
+  } catch {}
 }
 
 export function say(text: string) {

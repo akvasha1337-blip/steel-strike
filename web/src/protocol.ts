@@ -4,13 +4,26 @@
 export type LedMode = 'solid' | 'blink' | 'pulse' | 'off';
 
 export type HubEvent =
-  | { t: 'hello'; fw: string; layout: 'hub' | 'nodes'; targets: number; mac?: string; name?: string }
+  | {
+      t: 'hello';
+      fw: string;
+      layout: 'hub' | 'nodes';
+      targets: number;
+      mac?: string;
+      name?: string;
+      /** Wired builds: how the plates' sensors are read. */
+      input?: HubInput;
+      /** Standalone-game settings (hubs with a speaker). */
+      solo?: HubSolo;
+      speaker?: boolean;
+    }
   | { t: 'hit'; id: number; amp: number; ts: number }
   | { t: 'node'; id: number; online: boolean; batt?: number; rssi?: number; link?: number; mac?: string }
   | { t: 'hb'; ts: number }
   | { t: 'pong'; ts: number; seq?: number }
   | { t: 'cal'; id: number; peak: number; noise: number; stage?: 'noise' | 'strike' | 'done' | 'timeout' }
-  | { t: 'lvl'; id: number; v: number }
+  | { t: 'lvl'; id: number; v: number; closed?: boolean }
+  | { t: 'solo'; state: string; mode: number; hits: number; misses: number; wrong: number; early: number; ms: number; score: number }
   | { t: 'cfg'; id: number; threshold: number; debounce: number }
   | { t: 'wifi'; mode: 'sta' | 'ap' | 'off'; ip?: string; ssid?: string }
   | { t: 'pair'; open: boolean; secs?: number }
@@ -32,9 +45,28 @@ export type HubCommand =
   | { c: 'unpair'; id: number }
   | { c: 'ping'; seq?: number }
   | { c: 'relay'; d: unknown }
+  | { c: 'say'; ids?: number[]; all?: boolean; sound?: 'beep' | 'standby' | 'buzz' | 'ding' | 'end' | 'test'; queue?: boolean }
+  | ({ c: 'solo' } & Partial<HubSolo>)
+  | { c: 'input'; type: 'piezo' | 'switch'; logic?: SwitchLogic; pulseMs?: number }
   | { c: 'reboot' };
 
-const EVENT_TYPES = new Set(['hello', 'hit', 'node', 'hb', 'pong', 'cal', 'lvl', 'cfg', 'wifi', 'pair', 'relay', 'err']);
+export type SwitchLogic = 'closes' | 'opens' | 'auto';
+export interface HubInput {
+  type: 'piezo' | 'switch';
+  logic: SwitchLogic;
+  pulseMs: number;
+}
+export interface HubSolo {
+  on: boolean;
+  mode: number;
+  targets: number;
+  rounds: number;
+  seqLen: number;
+  timedS: number;
+  volume: number;
+}
+
+const EVENT_TYPES = new Set(['hello', 'hit', 'node', 'hb', 'pong', 'cal', 'lvl', 'cfg', 'wifi', 'pair', 'relay', 'err', 'solo']);
 
 /** Parse one line from the hub. Returns null for debug lines (starting with '#'), blanks and junk. */
 export function parseLine(line: string): HubEvent | null {

@@ -41,6 +41,9 @@ jobs:
           pip install platformio
           cd web && npm ci
 
+      - name: Test firmware logic (switch debounce, voice player, standalone games) on the PC
+        run: make -C firmware/test_host
+
       - name: Test web app
         run: |
           cd web
@@ -57,7 +60,7 @@ jobs:
       - name: Build firmware
         run: |
           cd firmware
-          pio run -e hub_esp32 -e node_c3 -e hub_esp32_wired -e hub_esp32s3
+          pio run -e hub_esp32 -e node_c3 -e hub_esp32_wired -e hub_esp32s3 -e hub_instant
           pio run -e hub_esp32 -t buildfs
 
       - name: Collect firmware for one-click install
@@ -65,12 +68,21 @@ jobs:
           set -e
           P=~/.platformio/packages/framework-arduinoespressif32/tools/partitions
           OUT=web/dist/firmware
-          mkdir -p $OUT/hub $OUT/hub-wired $OUT/node
+          mkdir -p $OUT/hub $OUT/hub-wired $OUT/hub-instant $OUT/node
           cp firmware/.pio/build/hub_esp32/{bootloader.bin,partitions.bin,firmware.bin,littlefs.bin} $OUT/hub/
           # Wired hub: same board, partitions and web-app image, different firmware
           cp firmware/.pio/build/hub_esp32_wired/{bootloader.bin,partitions.bin,firmware.bin} $OUT/hub-wired/
           cp firmware/.pio/build/hub_esp32/littlefs.bin $OUT/hub-wired/
           cp $P/boot_app0.bin $OUT/hub-wired/
+          # Instant hub (switch targets, speaker, standalone games): same layout again
+          cp firmware/.pio/build/hub_instant/{bootloader.bin,partitions.bin,firmware.bin} $OUT/hub-instant/
+          cp firmware/.pio/build/hub_esp32/littlefs.bin $OUT/hub-instant/
+          cp $P/boot_app0.bin $OUT/hub-instant/
+          # One file for esptool-js / any flasher: write it at address 0x0
+          B=firmware/.pio/build/hub_instant
+          python ~/.platformio/packages/tool-esptoolpy/esptool.py --chip esp32 merge_bin -o $OUT/steel-strike-instant-hub-FLASH-AT-0x0.bin \
+            0x1000 $B/bootloader.bin 0x8000 $B/partitions.bin 0xe000 $P/boot_app0.bin 0x10000 $B/firmware.bin 0x3d0000 firmware/.pio/build/hub_esp32/littlefs.bin
+          ls -l $B/firmware.bin $OUT/steel-strike-instant-hub-FLASH-AT-0x0.bin
           cp firmware/.pio/build/node_c3/{bootloader.bin,partitions.bin,firmware.bin} $OUT/node/
           cp $P/boot_app0.bin $OUT/hub/
           cp $P/boot_app0.bin $OUT/node/
@@ -90,6 +102,7 @@ jobs:
             firmware/.pio/build/*/firmware.bin
             firmware/.pio/build/*/firmware.elf
             firmware/.pio/build/hub_esp32/littlefs.bin
+            web/dist/firmware/steel-strike-instant-hub-FLASH-AT-0x0.bin
 
       - uses: actions/upload-pages-artifact@v3
         if: github.ref == 'refs/heads/main'

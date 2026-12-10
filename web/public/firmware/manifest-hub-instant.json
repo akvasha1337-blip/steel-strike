@@ -1,0 +1,17 @@
+{
+  "name": "Steel Strike instant hub (ESP32 DevKit, switch targets, speaker, plays without a phone)",
+  "version": "1.1.0",
+  "new_install_prompt_erase": true,
+  "builds": [
+    {
+      "chipFamily": "ESP32",
+      "parts": [
+        { "path": "hub-instant/bootloader.bin", "offset": 4096 },
+        { "path": "hub-instant/partitions.bin", "offset": 32768 },
+        { "path": "hub-instant/boot_app0.bin", "offset": 57344 },
+        { "path": "hub-instant/firmware.bin", "offset": 65536 },
+        { "path": "hub-instant/littlefs.bin", "offset": 3997696 }
+      ]
+    }
+  ]
+}
